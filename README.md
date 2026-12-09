@@ -13,16 +13,18 @@ The agent will automatically load the `AGENTS.md` and `README.md` instructions t
 
 When this repository is loaded as a skill, the agent should:
 1. **Verify ADB**: Check if `adb` is available in the environment.
-2. **Connect Device**: Use `./tools/debloat.sh` with the provided device ID or IP.
-3. **Safety Check**: Inform the user that the Google Play Store and the active Launcher are protected and will not be removed.
-4. **Execution**: Run the debloat script and report the result.
+2. **Connect Device**: Use `./tools/debloat.sh` with the provided device ID or IP (with optional `:port`).
+3. **Safety Check**: Inform the user that the Google Play Store, Google Play Services, core Android system packages, and the detected default Launcher are protected and will not be removed (and the script aborts if the launcher cannot be detected).
+4. **Execution**: Run the debloat script and report the result (including the saved removal manifest path).
 
 ## 🚀 Features
 
-- **Comprehensive Removal**: Targets all installed packages except for critical system components.
+- **Comprehensive Removal**: Targets installed non-protected packages while preserving critical system components.
 - **Safety First**: 
-  - **Protects Google Play Store**: Ensures you can still install and update apps.
-  - **Protects Default Launcher**: Dynamically detects and protects the active launcher to prevent bricking the device.
+  - **Protects Google Play Store & Play Services**: Ensures you can still install, update, and run apps.
+  - **Protects Core Android Components**: Protects `android`, System UI, Settings, Telephony, WebView, IME, and Package Installer packages.
+  - **Protects Default Launcher**: Dynamically detects and protects the default/active launcher (and aborts if it cannot be detected) to prevent bricking the device.
+- **Manifest Logging & Restoration**: Logs uninstalled/disabled packages to a manifest file so `tools/restore.sh` can re-install or re-enable them.
 - **Fallback Mechanism**: If a package cannot be fully uninstalled, the tool attempts to disable it.
 - **ADB Integration**: Works over USB or Wi-Fi.
 
@@ -60,7 +62,12 @@ active launcher. It does not claim to detect or remove third-party SDK code embe
 inside other apps.
 
 ### Restoring apps
-If you accidentally removed something important, you can reinstall it using the following ADB command:
+`tools/debloat.sh` writes a manifest of uninstalled/disabled packages (under `~/.local/share/debloat-my-android/` by default, or `$DEBLOAT_LOG_DIR`). You can restore everything from a run or a single package with `tools/restore.sh`:
+```bash
+./tools/restore.sh --manifest <path_to_manifest> [device_id/ip]
+./tools/restore.sh --package <package_name> [device_id/ip]
+```
+Or reinstall a single package directly via ADB:
 ```bash
 adb shell cmd package install-existing <package_name>
 ```

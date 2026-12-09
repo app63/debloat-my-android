@@ -2,7 +2,7 @@ name: ADB Skill Test
 
 on:
   push:
-    branches: [ main, feature/debloat-skill ]
+    branches: [ main, feature/debloat-skill, "feat/*", "fix/*" ]
   pull_request:
     branches: [ main ]
 
@@ -13,58 +13,162 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Run Mock Debloat Test
+      - name: Syntax and lint checks
         run: |
-          # 1. Create a mock adb binary
-          mkdir -p bin
-          cat << 'EOF' > bin/adb
+          bash -n tools/debloat.sh tools/restore.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck tools/debloat.sh tools/restore.sh
+          fi
+
+      - name: Run Mock Debloat and Restore Tests
+        run: |
+          TMP_DIR=$(mktemp -d)
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          mkdir -p "$TMP_DIR/bin" "$TMP_DIR/logs"
+
+          cat << 'EOF' > "$TMP_DIR/bin/adb"
           #!/bin/bash
+          if [ -n "${MOCK_ADB_LOG:-}" ]; then
+            echo "$*" >> "$MOCK_ADB_LOG"
+          fi
+
+          # Reject invalid `adb -s <target> connect`
+          if [[ "$1" == "-s" ]] && [[ "$3" == "connect" ]]; then
+            echo "adb: connect does not accept -s" >&2
+            exit 1
+          fi
+
+          if [[ "$1" == "connect" ]]; then
+            echo "connected to $2"
+            exit 0
+          fi
+
+          if [[ "$1" == "devices" ]]; then
+            printf 'List of devices attached\r\n'
+            if [ "${MOCK_DEVICE_COUNT:-1}" -eq 1 ]; then
+              printf 'MOCK1234\tdevice\r\n'
+            elif [ "${MOCK_DEVICE_COUNT:-1}" -eq 2 ]; then
+              printf 'MOCK1234\tdevice\r\nMOCK5678\tdevice\r\n'
+            fi
+            exit 0
+          fi
+
+          EOL=$'\n'
+          if [ "${MOCK_CRLF:-0}" = "1" ]; then
+            EOL=$'\r\n'
+          fi
+
           if [[ "$*" == *"shell getprop ro.product.model"* ]]; then
-            echo "Mock Android Phone"
-          elif [[ "$*" == *"shell pm list packages -u"* ]]; then
-            echo "package:com.android.vending"
-            echo "package:com.android.launcher3"
-            echo "package:com.google.android.apps.maps"
-            echo "package:com.google.android.gms"
-            echo "package:com.snapchat.android"
-            echo "package:com.google.mainline.go.telemetry"
-            echo "package:com.android.settings"
+            printf 'Mock Android Phone%s' "$EOL"
+          elif [[ "$*" == *"shell cmd package resolve-activity"* ]]; then
+            if [ "${MOCK_RESOLVE_LAUNCHER:-0}" = "1" ]; then
+              printf 'priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true%s' "$EOL"
+              printf 'com.teslacoilsw.launcher/.NovaLauncher%s' "$EOL"
+            fi
           elif [[ "$*" == *"shell dumpsys window"* ]]; then
-            echo "mCurrentFocus=Window{package=com.android.launcher3/com.android.launcher3.Launcher}"
+            case "${MOCK_WINDOW_STYLE:-package_eq}" in
+              package_eq)
+                printf 'mCurrentFocus=Window{package=com.android.launcher3/com.android.launcher3.Launcher}%s' "$EOL"
+                ;;
+              u0_format)
+                printf 'mCurrentFocus=Window{12345 u0 com.google.android.apps.nexuslauncher/com.google.android.apps.nexuslauncher.NexusLauncherActivity}%s' "$EOL"
+                ;;
+              empty)
+                printf 'mCurrentFocus=null%s' "$EOL"
+                ;;
+            esac
+          elif [[ "$*" == *"shell pm list packages -u"* ]]; then
+            for p in \
+              com.android.vending \
+              com.android.launcher3 \
+              com.google.android.apps.nexuslauncher \
+              com.teslacoilsw.launcher \
+              com.google.android.apps.maps \
+              com.google.android.gms \
+              com.android.systemui \
+              com.android.settings \
+              com.snapchat.android \
+              com.google.mainline.go.telemetry \
+              com.oem.forced.bloat; do
+              printf 'package:%s%s' "$p" "$EOL"
+            done
           elif [[ "$*" == *"shell pm uninstall"* ]]; then
-            # Fail if trying to uninstall protected apps
+            if [[ "$*" == *"com.android.vending"* ]] || [[ "$*" == *"com.android.launcher3"* ]] || [[ "$*" == *"com.google.android.gms"* ]] || [[ "$*" == *"com.android.systemui"* ]] || [[ "$*" == *"com.android.settings"* ]]; then
+              echo "Failure [NOT ALLOWED]"
+              exit 1
+            fi
+            if [[ "$*" == *"com.oem.forced.bloat"* ]]; then
+              echo "Failure [DELETE_FAILED_INTERNAL_ERROR]"
+              exit 1
+            fi
+            echo "Success"
+            exit 0
+          elif [[ "$*" == *"shell pm disable-user"* ]]; then
             if [[ "$*" == *"com.android.vending"* ]] || [[ "$*" == *"com.android.launcher3"* ]] || [[ "$*" == *"com.google.android.gms"* ]]; then
               echo "Failure [NOT ALLOWED]"
               exit 1
             fi
             echo "Success"
             exit 0
-          elif [[ "$*" == *"shell pm disable-user"* ]]; then
-             if [[ "$*" == *"com.android.vending"* ]] || [[ "$*" == *"com.android.launcher3"* ]] || [[ "$*" == *"com.google.android.gms"* ]]; then
-              echo "Failure [NOT ALLOWED]"
-              exit 1
-            fi
+          elif [[ "$*" == *"shell cmd package install-existing"* ]] || [[ "$*" == *"shell pm enable"* ]]; then
             echo "Success"
             exit 0
           fi
           EOF
-          chmod +x bin/adb
-          
-          # Add mock adb to PATH
-          export PATH=$PWD/bin:$PATH
-          
-          # Run the script
-          chmod +x tools/debloat.sh
-          ./tools/debloat.sh mock_device
-          
-          # Verify safety protections
-          ./tools/debloat.sh mock_device > test_output.log
-          grep "Skipping protected package: com.android.vending" test_output.log
-          grep "Protecting current launcher: com.android.launcher3" test_output.log
+          chmod +x "$TMP_DIR/bin/adb"
+          chmod +x tools/debloat.sh tools/restore.sh
 
-          # Verify tracker-only mode removes tracked packages and not protected services
-          ./tools/debloat.sh --trackers-only mock_device > tracker_output.log
-          grep "Removing com.snapchat.android..." tracker_output.log
-          grep "Removing com.google.mainline.go.telemetry..." tracker_output.log
-          ! grep "Removing com.android.vending..." tracker_output.log
-          ! grep "Removing com.google.android.gms..." tracker_output.log
+          export PATH="$TMP_DIR/bin:$PATH"
+          export DEBLOAT_LOG_DIR="$TMP_DIR/logs"
+          export MOCK_ADB_LOG="$TMP_DIR/adb_calls.log"
+
+          # 1. Default mode with package= launcher format
+          ./tools/debloat.sh mock_device > "$TMP_DIR/test_output.log"
+          grep -q "Protecting current launcher: com.android.launcher3" "$TMP_DIR/test_output.log"
+          grep -q "Skipping protected package: com.android.vending" "$TMP_DIR/test_output.log"
+          grep -q "Skipping protected package: com.google.android.gms" "$TMP_DIR/test_output.log"
+          grep -q "Skipping protected package: com.android.systemui" "$TMP_DIR/test_output.log"
+          grep -q "Skipping protected package: com.android.settings" "$TMP_DIR/test_output.log"
+          grep -q "Removing com.google.android.apps.maps..." "$TMP_DIR/test_output.log"
+          grep -q "Could not uninstall com.oem.forced.bloat, attempting to disable..." "$TMP_DIR/test_output.log"
+
+          MANIFEST=$(ls -1t "$TMP_DIR"/logs/removed_*.log | head -n 1)
+          test -s "$MANIFEST"
+          grep -q "^uninstall com.google.android.apps.maps$" "$MANIFEST"
+          grep -q "^disable com.oem.forced.bloat$" "$MANIFEST"
+
+          # 2. Tracker-only mode removes tracked packages and preserves protected + non-tracker apps
+          ./tools/debloat.sh --trackers-only mock_device > "$TMP_DIR/tracker_output.log"
+          grep -q "Removing com.snapchat.android..." "$TMP_DIR/tracker_output.log"
+          grep -q "Removing com.google.mainline.go.telemetry..." "$TMP_DIR/tracker_output.log"
+          ! grep -q "Removing com.android.vending..." "$TMP_DIR/tracker_output.log"
+          ! grep -q "Removing com.google.android.gms..." "$TMP_DIR/tracker_output.log"
+          ! grep -q "Removing com.google.android.apps.maps..." "$TMP_DIR/tracker_output.log"
+
+          # 3. Real-device dumpsys window u0 format + CRLF output
+          MOCK_WINDOW_STYLE=u0_format MOCK_CRLF=1 ./tools/debloat.sh --trackers-only mock_device > "$TMP_DIR/crlf_output.log"
+          grep -q "Protecting current launcher: com.google.android.apps.nexuslauncher" "$TMP_DIR/crlf_output.log"
+          grep -q "Removing com.snapchat.android..." "$TMP_DIR/crlf_output.log"
+
+          # 4. resolve-activity launcher detection + single-device auto-detect
+          MOCK_RESOLVE_LAUNCHER=1 MOCK_DEVICE_COUNT=1 ./tools/debloat.sh --trackers-only > "$TMP_DIR/auto_output.log"
+          grep -q "Protecting current launcher: com.teslacoilsw.launcher" "$TMP_DIR/auto_output.log"
+
+          # 5. Abort safely when launcher cannot be detected
+          if MOCK_WINDOW_STYLE=empty MOCK_RESOLVE_LAUNCHER=0 ./tools/debloat.sh mock_device > "$TMP_DIR/empty_launcher.log" 2>&1; then
+            echo "Expected failure when launcher is undetectable"
+            exit 1
+          fi
+
+          # 6. Restore via manifest over IP:PORT (must call `adb connect` without `-s`)
+          : > "$MOCK_ADB_LOG"
+          ./tools/restore.sh --manifest "$MANIFEST" 192.168.1.50:5555 > "$TMP_DIR/restore_output.log"
+          grep -q "^connect 192.168.1.50:5555$" "$MOCK_ADB_LOG"
+          grep -q "Restoring com.google.android.apps.maps (uninstall)..." "$TMP_DIR/restore_output.log"
+          grep -q "Restoring com.oem.forced.bloat (disable)..." "$TMP_DIR/restore_output.log"
+          grep -q "^-s 192.168.1.50:5555 shell cmd package install-existing com.google.android.apps.maps$" "$MOCK_ADB_LOG"
+          grep -q "^-s 192.168.1.50:5555 shell pm enable com.oem.forced.bloat$" "$MOCK_ADB_LOG"
+
+          # 7. Restore guidance mode (no manifest/package flag)
+          ./tools/restore.sh 192.168.1.50 > "$TMP_DIR/restore_guidance.log"
+          grep -q "Latest debloat manifest found:" "$TMP_DIR/restore_guidance.log"
