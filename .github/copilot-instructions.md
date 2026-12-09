@@ -22,21 +22,23 @@ address first.
 
 ### Restore
 
-Use the repository-supported per-package restore command:
+Restore packages from a manifest created by `tools/debloat.sh`, restore a single package, or use ADB directly:
 
 ```bash
+./tools/restore.sh --manifest <manifest_file> [device-id-or-ip]
+./tools/restore.sh --package <package_name> [device-id-or-ip]
 adb shell cmd package install-existing <package_name>
 ```
 
-`tools/restore.sh` expects a device IP and prints restoration guidance; it does not maintain
-a backup or reinstall packages itself.
+Running `./tools/restore.sh [device-id-or-ip]` without `--manifest` or `--package` prints restoration guidance and points to the latest manifest if present.
 
 ### Validation
 
-There is no build or lint tool. At minimum, syntax-check both scripts:
+Syntax-check and lint both scripts:
 
 ```bash
 bash -n tools/debloat.sh tools/restore.sh
+shellcheck tools/debloat.sh tools/restore.sh
 ```
 
 The only automated test is `.github/workflows/test-skill.yml`. It replaces `adb` with a
@@ -55,11 +57,13 @@ both protected-package skips and the detected launcher protection.
 ## Architecture
 
 - `tools/debloat.sh` is the implementation entry point. It resolves the target, verifies ADB
-  shell access, discovers the active launcher from `dumpsys window`, enumerates packages,
-  protects Play Store and launcher, then uses
+  shell access, discovers the default/active launcher via `cmd package resolve-activity` with
+  `dumpsys window` fallback (aborting if undetected), enumerates packages, protects Play Store,
+  Play Services, core system packages, and launcher, logs a removal manifest, then uses
   `pm uninstall -k --user 0` with `pm disable-user --user 0` as fallback.
-- `tools/restore.sh` is a thin IP-based wrapper that documents package restoration because
-  the debloat process has no package removal manifest.
+- `tools/restore.sh` supports the same target/IP connection resolution as `debloat.sh` and
+  restores packages via `--manifest <file>` or `--package <pkg>`, or prints restoration
+  guidance when run without those flags.
 - `README.md` is the primary user-facing documentation; localized README variants describe
   the same workflow.
 - `AGENTS.md` contains the agent-specific safety and operational rules. Treat that file as
